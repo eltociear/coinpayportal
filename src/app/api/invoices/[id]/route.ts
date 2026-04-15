@@ -1,19 +1,26 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
-import { verifyToken } from '@/lib/auth/jwt';
-import { getJwtSecret } from '@/lib/secrets';
+import { authenticateRequest, isMerchantAuth, isBusinessAuth } from '@/lib/auth/middleware';
 
-function getAuth(request: NextRequest) {
-  const authHeader = request.headers.get('authorization');
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-  const token = authHeader.substring(7);
-  const jwtSecret = getJwtSecret();
-  if (!jwtSecret) return null;
-  try {
-    return verifyToken(token, jwtSecret);
-  } catch {
-    return null;
+type InvoiceOwnerFilter =
+  | { field: 'user_id'; value: string }
+  | { field: 'business_id'; value: string };
+
+async function resolveAuth(request: NextRequest): Promise<
+  { ok: true; filter: InvoiceOwnerFilter } | { ok: false; status: number; error: string }
+> {
+  const supabase = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!);
+  const authResult = await authenticateRequest(supabase, request.headers.get('authorization'));
+  if (!authResult.success || !authResult.context) {
+    return { ok: false, status: 401, error: authResult.error || 'Unauthorized' };
   }
+  if (isMerchantAuth(authResult.context)) {
+    return { ok: true, filter: { field: 'user_id', value: authResult.context.merchantId } };
+  }
+  if (isBusinessAuth(authResult.context)) {
+    return { ok: true, filter: { field: 'business_id', value: authResult.context.businessId } };
+  }
+  return { ok: false, status: 401, error: 'Unauthorized' };
 }
 
 /**
@@ -25,8 +32,8 @@ export async function GET(
 ) {
   try {
     const { id } = await params;
-    const decoded = getAuth(request);
-    if (!decoded) return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
+    const auth = await resolveAuth(request);
+    if (!auth.ok) return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
 
     const supabase = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!);
     const { data: invoice, error } = await supabase
@@ -38,7 +45,7 @@ export async function GET(
         invoice_schedules (*)
       `)
       .eq('id', id)
-      .eq('user_id', decoded.userId)
+      .eq(auth.filter.field, auth.filter.value)
       .single();
 
     if (error || !invoice) {
@@ -60,18 +67,17 @@ export async function PUT(
 ) {
   try {
     const { id } = await params;
-    const decoded = getAuth(request);
-    if (!decoded) return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
+    const auth = await resolveAuth(request);
+    if (!auth.ok) return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
 
     const supabase = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!);
     const body = await request.json();
 
-    // Only allow updating certain fields based on status
     const { data: existing } = await supabase
       .from('invoices')
       .select('status')
       .eq('id', id)
-      .eq('user_id', decoded.userId)
+      .eq(auth.filter.field, auth.filter.value)
       .single();
 
     if (!existing) {
@@ -81,8 +87,6 @@ export async function PUT(
     const allowedFields: Record<string, unknown> = {};
     const editableFields = ['client_id', 'currency', 'amount', 'crypto_currency', 'due_date', 'notes', 'merchant_wallet_address', 'wallet_id'];
 
-    // Draft invoices: can edit everything
-    // Sent invoices: can only cancel or mark paid
     if (existing.status === 'draft') {
       for (const field of editableFields) {
         if (body[field] !== undefined) allowedFields[field] = body[field];
@@ -90,7 +94,6 @@ export async function PUT(
     }
 
     if (body.status) {
-      // Allowed transitions
       const transitions: Record<string, string[]> = {
         draft: ['sent', 'cancelled'],
         sent: ['paid', 'overdue', 'cancelled'],
@@ -117,7 +120,7 @@ export async function PUT(
       .from('invoices')
       .update(allowedFields)
       .eq('id', id)
-      .eq('user_id', decoded.userId)
+      .eq(auth.filter.field, auth.filter.value)
       .select(`*, clients (id, name, email, company_name), businesses (id, name)`)
       .single();
 
@@ -140,17 +143,16 @@ export async function DELETE(
 ) {
   try {
     const { id } = await params;
-    const decoded = getAuth(request);
-    if (!decoded) return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
+    const auth = await resolveAuth(request);
+    if (!auth.ok) return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
 
     const supabase = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!);
 
-    // Only allow deleting draft invoices
     const { data: invoice } = await supabase
       .from('invoices')
       .select('status')
       .eq('id', id)
-      .eq('user_id', decoded.userId)
+      .eq(auth.filter.field, auth.filter.value)
       .single();
 
     if (!invoice) {
@@ -165,7 +167,7 @@ export async function DELETE(
       .from('invoices')
       .delete()
       .eq('id', id)
-      .eq('user_id', decoded.userId);
+      .eq(auth.filter.field, auth.filter.value);
 
     if (error) {
       return NextResponse.json({ success: false, error: 'Failed to delete invoice' }, { status: 500 });

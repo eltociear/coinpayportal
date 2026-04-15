@@ -808,8 +808,8 @@ describe('DashboardPage', () => {
       render(<DashboardPage />);
 
       await waitFor(() => {
-        // Dates should be formatted as localized date strings
-        const datePattern = /\d{1,2}\/\d{1,2}\/\d{4}/;
+        // Dates should be formatted as localized date strings (locale-agnostic: MM/DD/YYYY or YYYY/M/D etc.)
+        const datePattern = /\d{1,4}[\/\-]\d{1,2}[\/\-]\d{1,4}/;
         const dateElements = screen.getAllByText(datePattern);
         expect(dateElements.length).toBeGreaterThan(0);
       });

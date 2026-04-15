@@ -1,29 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
-import { verifyToken } from '@/lib/auth/jwt';
-import { getJwtSecret } from '@/lib/secrets';
+import { authenticateRequest, isMerchantAuth, isBusinessAuth } from '@/lib/auth/middleware';
 import { getFeePercentage } from '@/lib/payments/fees';
 import { isBusinessPaidTier } from '@/lib/entitlements/service';
 
 /**
  * GET /api/invoices
- * List all invoices for authenticated merchant
+ * List all invoices for authenticated merchant or business (API key)
  */
 export async function GET(request: NextRequest) {
   try {
-    const authHeader = request.headers.get('authorization');
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return NextResponse.json({ success: false, error: 'Missing authorization header' }, { status: 401 });
-    }
-
-    const token = authHeader.substring(7);
-    const jwtSecret = getJwtSecret();
-    if (!jwtSecret) {
-      return NextResponse.json({ success: false, error: 'Server configuration error' }, { status: 500 });
-    }
-
-    const decoded = verifyToken(token, jwtSecret);
     const supabase = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!);
+    const authHeader = request.headers.get('authorization');
+    const authResult = await authenticateRequest(supabase, authHeader);
+
+    if (!authResult.success || !authResult.context) {
+      return NextResponse.json({ success: false, error: authResult.error || 'Unauthorized' }, { status: 401 });
+    }
 
     const { searchParams } = new URL(request.url);
     const businessId = searchParams.get('business_id');
@@ -39,10 +32,16 @@ export async function GET(request: NextRequest) {
         clients (id, name, email, company_name),
         businesses (id, name)
       `)
-      .eq('user_id', decoded.userId)
       .order('created_at', { ascending: false });
 
-    if (businessId) query = query.eq('business_id', businessId);
+    if (isMerchantAuth(authResult.context)) {
+      query = query.eq('user_id', authResult.context.merchantId);
+      if (businessId) query = query.eq('business_id', businessId);
+    } else if (isBusinessAuth(authResult.context)) {
+      // API key auth: scope to this business only
+      query = query.eq('business_id', authResult.context.businessId);
+    }
+
     if (status) query = query.eq('status', status);
     if (clientId) query = query.eq('client_id', clientId);
     if (dateFrom) query = query.gte('created_at', new Date(dateFrom).toISOString());
@@ -68,52 +67,71 @@ export async function GET(request: NextRequest) {
 
 /**
  * POST /api/invoices
- * Create a new invoice
+ * Create a new invoice. Supports both JWT and API key authentication.
+ *
+ * API key auth: business_id is inferred from the key (body field optional but must match if provided).
+ * JWT auth: business_id required in body.
  */
 export async function POST(request: NextRequest) {
   try {
-    const authHeader = request.headers.get('authorization');
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return NextResponse.json({ success: false, error: 'Missing authorization header' }, { status: 401 });
-    }
-
-    const token = authHeader.substring(7);
-    const jwtSecret = getJwtSecret();
-    if (!jwtSecret) {
-      return NextResponse.json({ success: false, error: 'Server configuration error' }, { status: 500 });
-    }
-
-    const decoded = verifyToken(token, jwtSecret);
     const supabase = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!);
+    const authHeader = request.headers.get('authorization');
+    const authResult = await authenticateRequest(supabase, authHeader);
+
+    if (!authResult.success || !authResult.context) {
+      return NextResponse.json({ success: false, error: authResult.error || 'Unauthorized' }, { status: 401 });
+    }
 
     const body = await request.json();
     const {
-      business_id, client_id, currency, amount, crypto_currency,
+      business_id: bodyBusinessId, client_id, currency, amount, crypto_currency,
       due_date, notes, wallet_id, merchant_wallet_address,
       schedule, // optional: { recurrence, custom_interval_days, end_date, max_occurrences }
     } = body;
 
-    if (!business_id || !amount || amount <= 0) {
-      return NextResponse.json({ success: false, error: 'business_id and positive amount are required' }, { status: 400 });
+    if (!amount || amount <= 0) {
+      return NextResponse.json({ success: false, error: 'Positive amount is required' }, { status: 400 });
     }
 
-    // Verify business belongs to user
-    const { data: business } = await supabase
-      .from('businesses')
-      .select('id')
-      .eq('id', business_id)
-      .eq('merchant_id', decoded.userId)
-      .single();
+    let resolvedBusinessId: string;
+    let resolvedMerchantId: string;
 
-    if (!business) {
-      return NextResponse.json({ success: false, error: 'Business not found' }, { status: 404 });
+    if (isBusinessAuth(authResult.context)) {
+      // API key auth: business is known from the key
+      resolvedBusinessId = authResult.context.businessId;
+      resolvedMerchantId = authResult.context.merchantId;
+
+      // If caller also passed business_id, it must match
+      if (bodyBusinessId && bodyBusinessId !== resolvedBusinessId) {
+        return NextResponse.json({ success: false, error: 'business_id does not match API key' }, { status: 403 });
+      }
+    } else if (isMerchantAuth(authResult.context)) {
+      if (!bodyBusinessId) {
+        return NextResponse.json({ success: false, error: 'business_id is required' }, { status: 400 });
+      }
+      resolvedMerchantId = authResult.context.merchantId;
+      resolvedBusinessId = bodyBusinessId;
+
+      // Verify business belongs to this merchant
+      const { data: business } = await supabase
+        .from('businesses')
+        .select('id')
+        .eq('id', resolvedBusinessId)
+        .eq('merchant_id', resolvedMerchantId)
+        .single();
+
+      if (!business) {
+        return NextResponse.json({ success: false, error: 'Business not found' }, { status: 404 });
+      }
+    } else {
+      return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
     }
 
     // Generate invoice number
     const { data: maxInvoice } = await supabase
       .from('invoices')
       .select('invoice_number')
-      .eq('business_id', business_id)
+      .eq('business_id', resolvedBusinessId)
       .order('created_at', { ascending: false })
       .limit(1)
       .single();
@@ -126,14 +144,14 @@ export async function POST(request: NextRequest) {
     const invoiceNumber = `INV-${String(nextNum).padStart(3, '0')}`;
 
     // Determine fee rate
-    const isPaidTier = await isBusinessPaidTier(supabase, business_id);
+    const isPaidTier = await isBusinessPaidTier(supabase, resolvedBusinessId);
     const feeRate = getFeePercentage(isPaidTier);
 
     const { data: invoice, error } = await supabase
       .from('invoices')
       .insert({
-        user_id: decoded.userId,
-        business_id,
+        user_id: resolvedMerchantId,
+        business_id: resolvedBusinessId,
         client_id: client_id || null,
         invoice_number: invoiceNumber,
         status: 'draft',

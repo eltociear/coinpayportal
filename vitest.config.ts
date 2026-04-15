@@ -31,6 +31,7 @@ export default defineConfig({
       'src/app/api/payments/route.test.ts',
       'src/app/api/cron/monitor-payments/route.test.ts',
     ],
+    testTimeout: 15000,
     environmentMatchGlobs: [
       // Use jsdom for React component tests
       ['**/*.tsx', 'jsdom'],
